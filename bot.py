@@ -50,6 +50,7 @@ DEFAULTS = {
     "list_path": "/seller/shop/{shopId}/v2/invoice/time-slot",
     "set_path": "/seller/shop/{shopId}/v2/invoice/time-slot/set",
     "poll_seconds": 60,
+    "status_seconds": 60,
     "lookahead_days": 30,
     "auto_book": True,
     "telegram_bot_token": "",
@@ -58,6 +59,18 @@ DEFAULTS = {
     "browser_channel": "",
     "headless": True,
     "log_file": "bot.log",
+}
+
+ENV_MAP = {
+    "TG_TOKEN": "telegram_bot_token",
+    "TG_CHAT_ID": "telegram_chat_id",
+    "SHOP_ID": "shop_id",
+    "INVOICE_IDS": "invoice_ids",
+    "STOCK_ID": "stock_id",
+    "POOL_SOURCE": "pool_source",
+    "POLL_SECONDS": "poll_seconds",
+    "STATUS_SECONDS": "status_seconds",
+    "AUTO_BOOK": "auto_book",
 }
 
 
@@ -77,6 +90,23 @@ def load_config() -> dict:
         cfg = json.load(f)
     for k, v in DEFAULTS.items():
         cfg.setdefault(k, v)
+
+    # muhit o'zgaruvchilari (CI / Actions secrets) config'ni bosib o'tadi
+    for env_key, cfg_key in ENV_MAP.items():
+        val = os.environ.get(env_key)
+        if val is None or val == "":
+            continue
+        if cfg_key in ("poll_seconds", "status_seconds"):
+            cfg[cfg_key] = int(val)
+        elif cfg_key == "auto_book":
+            cfg[cfg_key] = val.strip().lower() in ("1", "true", "yes", "on")
+        elif cfg_key in ("invoice_ids",):
+            try:
+                cfg[cfg_key] = json.loads(val)
+            except Exception:
+                cfg[cfg_key] = [x for x in re.split(r"[,\s]+", val) if x]
+        else:
+            cfg[cfg_key] = val
     return cfg
 
 
@@ -125,7 +155,15 @@ def _system_browser_candidates() -> list:
     return outl
 
 
+def no_browser() -> bool:
+    """CI / Actions kabi muhitlarda brauzer ochilmaydi."""
+    return os.environ.get("NO_BROWSER", "").strip().lower() in ("1", "true", "yes") \
+        or os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
+
+
 def launch(cfg: dict, headless: bool | None = None):
+    if no_browser():
+        raise RuntimeError("Bu muhitda brauzer o'chirilgan (CI). Sesiya session.json dan o'qiladi.")
     from playwright.sync_api import sync_playwright
 
     if headless is None:
@@ -489,11 +527,11 @@ def session_book(cfg: dict, sess: dict, token: str, slot: dict) -> dict:
 
 # ---------------------------------------------------------------- telegram
 
-def notify(cfg: dict, text: str) -> None:
+def notify(cfg: dict, text: str) -> bool:
     token = (cfg.get("telegram_bot_token") or "").strip()
     chat = (cfg.get("telegram_chat_id") or "").strip()
     if not token or not chat:
-        return
+        return False
     try:
         import urllib.request
         import urllib.parse
@@ -501,8 +539,33 @@ def notify(cfg: dict, text: str) -> None:
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
         urllib.request.urlopen(url, data=data, timeout=20).read()
+        return True
     except Exception as e:
         out(f"Telegram xatosi: {e}")
+        return False
+
+
+def status_message(sess: dict, r: dict | None, extra: str = "") -> str:
+    """Har status_seconds da yuboriladigan holat xabari."""
+    now = dt.datetime.now().strftime("%d.%m.%Y %H:%M:%S")
+    http = r.get("status") if r else "-"
+    slotlar = 0
+    if r and isinstance(r.get("data"), dict):
+        ts = r["data"].get("timeSlots") or r["data"].get("slots") or []
+        if isinstance(ts, list):
+            slotlar = len(ts)
+    err = (r or {}).get("error") or ""
+    parts = [
+        f"Uzum bot holati: {now}",
+        f"shop: {sess.get('shop_id') or '-'}",
+        f"API: HTTP {http}",
+        f"ochiq slotlar: {slotlar}",
+    ]
+    if err:
+        parts.append(f"xato: {str(err)[:120]}")
+    if extra:
+        parts.append(extra)
+    return "\n".join(parts)
 
 
 # ---------------------------------------------------------------- commands
@@ -619,6 +682,11 @@ def harvest_session(cfg: dict, wait_seconds: int = 90) -> dict:
     sess = load_session()
     if sess.get("access"):
         return sess
+    if no_browser():
+        raise RuntimeError(
+            "Sesiya yo'q (session.json bo'sh) va bu muhitda brauzer yo'q. "
+            "session.json ni qo'lda qo'ying yoki `login` buyrug'ini lokal bajaring."
+        )
     pw, ctx, page = launch(cfg, headless=False)
     try:
         page.goto(cfg.get("home_url", "https://seller.uzum.uz/seller/"),
@@ -649,22 +717,46 @@ def cmd_status(cfg: dict) -> int:
     return 0
 
 
-def cmd_run(cfg: dict) -> int:
-    interval = int(cfg.get("poll_seconds", 60))
+def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
+    interval = max(10, int(cfg.get("poll_seconds", 60)))
+    status_every = max(0, int(cfg.get("status_seconds", 60)))
     notified: set = set()
     booked = False
     empty_logged = False
-    out(f"Kuzatuv boshlandi. Interval = {interval}s.  Ctrl+C bilan to'xtatiladi.")
+    started = time.time()
+    deadline = (started + minutes * 60) if minutes else None
+    last_status_at = 0.0
+    last_r: dict | None = None
+    scope = f"{minutes} daqiqa" if minutes else "cheksiz"
+    out(f"Kuzatuv boshlandi ({scope}). Interval = {interval}s, "
+        f"Telegram holat = {status_every}s.")
     try:
-        sess = harvest_session(cfg)
-        token = ensure_session_token(cfg, sess)
+        try:
+            sess = harvest_session(cfg)
+            token = ensure_session_token(cfg, sess)
+        except Exception as e:
+            out(f"XATO: {e}")
+            log_file_write(cfg, traceback.format_exc())
+            notify(cfg, f"Uzum bot ishga tushmadi: {e}")
+            return 0 if once else 1
         out(f"shop_id = {sess.get('shop_id')}")
+
+        def maybe_status(extra: str = "") -> None:
+            nonlocal last_status_at
+            if status_every and (time.time() - last_status_at) >= status_every:
+                notify(cfg, status_message(sess, last_r, extra=extra))
+                last_status_at = time.time()
 
         last_status = None
         while not booked:
+            if deadline is not None and time.time() >= deadline:
+                out("Vaqt tugadi - ish tugadi.")
+                break
+            err = ""
             try:
                 token = ensure_session_token(cfg, sess)
                 r = session_slots(cfg, sess, token)
+                last_r = r
                 status = r.get("status")
 
                 if status != last_status:
@@ -676,6 +768,9 @@ def cmd_run(cfg: dict) -> int:
                     if not empty_logged:
                         out("Bo'sh timeslot hozircha yo'q, kuzatilmoqda...")
                         empty_logged = True
+                    maybe_status()
+                    if once:
+                        break
                     time.sleep(interval)
                     continue
 
@@ -705,6 +800,7 @@ def cmd_run(cfg: dict) -> int:
                     out("auto_book o'chirilgan - faqat kuzatuv.")
 
             except Exception as e:
+                err = str(e)
                 out(f"Xatolik: {e}")
                 log_file_write(cfg, traceback.format_exc())
                 if "Sesiya" in str(e) or "token" in str(e).lower():
@@ -712,12 +808,19 @@ def cmd_run(cfg: dict) -> int:
                         sess = harvest_session(cfg, wait_seconds=180)
                     except Exception as e2:
                         out(f"Qayta ulanib bo'lmadi: {e2}")
+                        maybe_status(extra=f"xato: {e2}")
+                        if once:
+                            break
                         time.sleep(interval)
                         continue
 
+            maybe_status(extra=("xato: " + err[:120]) if err else "")
+            if once:
+                break
+
             time.sleep(interval)
 
-        return 0 if booked else 1
+        return 0 if (booked or once) else 1
     except KeyboardInterrupt:
         out("To'xtatildi.")
         return 0
@@ -754,10 +857,23 @@ def cmd_token(cfg: dict, wait_seconds: int = 900) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Uzum FBO timeslot boti")
-    ap.add_argument("cmd", choices=["login", "discover", "run", "status", "token"])
+    ap.add_argument("cmd", choices=["login", "discover", "run", "status", "token", "once"])
+    ap.add_argument("--minutes", type=int, default=0,
+                    help="run necha daqiqa ishlasin (0 = cheksiz). CI uchun.")
+    ap.add_argument("--once", action="store_true",
+                    help="bir marta so'rab, Telegram holat yuborib chiqadi (CI uchun)")
+    ap.add_argument("--status-seconds", type=int, default=None,
+                    help="Telegram holat xabari oralig'i (soniya)")
     args = ap.parse_args()
 
     cfg = load_config()
+    if args.status_seconds is not None:
+        cfg["status_seconds"] = max(0, args.status_seconds)
+    if os.environ.get("RUN_MINUTES"):
+        try:
+            args.minutes = int(os.environ["RUN_MINUTES"])
+        except ValueError:
+            pass
     try:
         if args.cmd == "login":
             return cmd_login(cfg)
@@ -767,7 +883,9 @@ def main() -> int:
             return cmd_status(cfg)
         if args.cmd == "token":
             return cmd_token(cfg)
-        return cmd_run(cfg)
+        if args.cmd == "once":
+            args.once = True
+        return cmd_run(cfg, minutes=args.minutes, once=args.once)
     except KeyboardInterrupt:
         out("To'xtatildi.")
         return 0

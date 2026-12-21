@@ -12,6 +12,7 @@
   "set_path": "/seller/shop/{shopId}/v2/invoice/time-slot/set",
 
   "poll_seconds": 60,
+  "status_seconds": 60,
   "lookahead_days": 30,
   "auto_book": true,
   "book_soonest": true,

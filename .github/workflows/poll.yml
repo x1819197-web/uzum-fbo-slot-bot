@@ -1,0 +1,69 @@
+name: Uzum slot poll (har 1 daqiqa)
+
+on:
+  schedule:
+    - cron: '* * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: uzum-slot-poll
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Kodni olish
+        uses: actions/checkout@v4
+
+      - name: Holat (shaxsiy data repo)
+        uses: actions/checkout@v4
+        with:
+          repository: x1819197-web/uzum-fbo-slot-data
+          token: ${{ secrets.DATA_TOKEN }}
+          path: data
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: O'rnatish
+        run: pip install -q requests
+
+      - name: Sesiya va configni ish papkasiga ko'chirish
+        run: |
+          mkdir -p data
+          cp -f data/session.json session.json 2>/dev/null || true
+          if [ -f data/config.json ]; then
+            cp -f data/config.json config.json
+          else
+            cp -f config.example.json config.json
+          fi
+          ls -la
+
+      - name: BIR so'rov + Telegram holat xabari
+        env:
+          NO_BROWSER: '1'
+        run: python bot.py run --once --status-seconds 60
+
+      - name: Holatni data repoga qaytarish
+        if: always()
+        run: |
+          mkdir -p data
+          cp -f session.json data/session.json 2>/dev/null || true
+          cp -f config.json data/config.json 2>/dev/null || true
+          cd data
+          git config user.name "uzum-bot"
+          git config user.email "uzum-bot@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "O'zgarish yo'q"
+            exit 0
+          fi
+          git commit -m "state ${{ github.run_id }} ${{ github.run_number }}"
+          git push
