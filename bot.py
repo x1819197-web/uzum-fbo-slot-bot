@@ -855,9 +855,45 @@ def cmd_token(cfg: dict, wait_seconds: int = 900) -> int:
         pw.stop()
 
 
+def cmd_tg(cfg: dict) -> int:
+    """Telegram bot tokenini tekshiradi va chat_id ni topadi."""
+    token = (cfg.get("telegram_bot_token") or "").strip()
+    if not token:
+        out("telegram_bot_token bo'sh. config.json ga yoki TG_TOKEN env ga qo'ying.")
+        return 1
+    try:
+        import urllib.request
+        raw = urllib.request.urlopen(
+            f"https://api.telegram.org/bot{token}/getUpdates", timeout=20).read()
+        data = json.loads(raw.decode())
+    except Exception as e:
+        out(f"Telegram API xatosi: {e}")
+        return 1
+    if not data.get("ok"):
+        out(f"Telegram API: {data}")
+        return 1
+    results = data.get("result") or []
+    if not results:
+        out("update yo'q. Botga /start yuboring va qayta ishga tushiring.")
+        return 1
+    chats = {}
+    for u in results:
+        m = u.get("message") or u.get("edited_message") or {}
+        chat = m.get("chat") or {}
+        if chat.get("id"):
+            label = " ".join(str(x) for x in (
+                chat.get("type", ""), chat.get("first_name", ""),
+                chat.get("last_name", ""), chat.get("username", "")) if x)
+            chats[str(chat["id"])] = label.strip()
+    for cid, label in chats.items():
+        out(f"chat_id = {cid}   ({label})")
+    out("config.json ga qo'shing:  \"telegram_chat_id\": \"<yuxaridagi id>\"")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Uzum FBO timeslot boti")
-    ap.add_argument("cmd", choices=["login", "discover", "run", "status", "token", "once"])
+    ap.add_argument("cmd", choices=["login", "discover", "run", "status", "token", "once", "tg"])
     ap.add_argument("--minutes", type=int, default=0,
                     help="run necha daqiqa ishlasin (0 = cheksiz). CI uchun.")
     ap.add_argument("--once", action="store_true",
@@ -883,6 +919,8 @@ def main() -> int:
             return cmd_status(cfg)
         if args.cmd == "token":
             return cmd_token(cfg)
+        if args.cmd == "tg":
+            return cmd_tg(cfg)
         if args.cmd == "once":
             args.once = True
         return cmd_run(cfg, minutes=args.minutes, once=args.once)

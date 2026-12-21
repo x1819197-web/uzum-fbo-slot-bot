@@ -16,11 +16,20 @@ jobs:
   poll:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
     steps:
+      - name: DATA_TOKEN hali qo'shilmagan
+        if: env.DATA_TOKEN == ''
+        run: |
+          echo "::warning::DATA_TOKEN secret'i topilmadi. Repo -> Settings -> Secrets and variables -> Actions -> New repository secret: name=DATA_TOKEN, value=<GitHub PAT>"
+
       - name: Kodni olish
+        if: env.DATA_TOKEN != ''
         uses: actions/checkout@v4
 
       - name: Holat (shaxsiy data repo)
+        if: env.DATA_TOKEN != ''
         uses: actions/checkout@v4
         with:
           repository: x1819197-web/uzum-fbo-slot-data
@@ -28,14 +37,17 @@ jobs:
           path: data
 
       - name: Python
+        if: env.DATA_TOKEN != ''
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: O'rnatish
+        if: env.DATA_TOKEN != ''
         run: pip install -q requests
 
       - name: Sesiya va configni ish papkasiga ko'chirish
+        if: env.DATA_TOKEN != ''
         run: |
           mkdir -p data
           cp -f data/session.json session.json 2>/dev/null || true
@@ -47,12 +59,13 @@ jobs:
           ls -la
 
       - name: BIR so'rov + Telegram holat xabari
+        if: env.DATA_TOKEN != ''
         env:
           NO_BROWSER: '1'
         run: python bot.py run --once --status-seconds 60
 
       - name: Holatni data repoga qaytarish
-        if: always()
+        if: always() && env.DATA_TOKEN != ''
         run: |
           mkdir -p data
           cp -f session.json data/session.json 2>/dev/null || true
