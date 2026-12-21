@@ -69,11 +69,11 @@ def load_config() -> dict:
             example = p
             break
     if not os.path.exists(CONFIG_PATH) and example:
-        with open(example, encoding="utf-8") as f:
+        with open(example, encoding="utf-8-sig") as f:
             cfg = json.load(f)
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
-    with open(CONFIG_PATH, encoding="utf-8") as f:
+    with open(CONFIG_PATH, encoding="utf-8-sig") as f:
         cfg = json.load(f)
     for k, v in DEFAULTS.items():
         cfg.setdefault(k, v)
@@ -386,7 +386,7 @@ SESSION_PATH = os.path.join(BASE_DIR, "session.json")
 
 def load_session() -> dict:
     try:
-        with open(SESSION_PATH, encoding="utf-8") as f:
+        with open(SESSION_PATH, encoding="utf-8-sig") as f:
             return json.load(f)
     except Exception:
         return {}
