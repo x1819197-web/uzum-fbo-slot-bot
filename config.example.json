@@ -1,0 +1,26 @@
+{
+  "base_url": "https://api-seller.uzum.uz/api",
+  "start_url": "https://seller.uzum.uz/seller/signin",
+  "home_url": "https://seller.uzum.uz/seller/",
+
+  "shop_id": null,
+  "invoice_ids": [],
+  "stock_id": null,
+  "pool_source": null,
+
+  "list_path": "/seller/shop/{shopId}/v2/invoice/time-slot",
+  "set_path": "/seller/shop/{shopId}/v2/invoice/time-slot/set",
+
+  "poll_seconds": 60,
+  "lookahead_days": 30,
+  "auto_book": true,
+  "book_soonest": true,
+
+  "telegram_bot_token": "",
+  "telegram_chat_id": "",
+
+  "profile_dir": "profile",
+  "browser_channel": "",
+  "headless": true,
+  "log_file": "bot.log"
+}

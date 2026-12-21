@@ -1,0 +1,17 @@
+_probe/
+profile/
+session.json
+config.json
+bot.log
+server_out.txt
+server_err.txt
+login_out.txt
+login_err.txt
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.venv/
+venv/
+.env
