@@ -527,22 +527,31 @@ def session_book(cfg: dict, sess: dict, token: str, slot: dict) -> dict:
 
 # ---------------------------------------------------------------- telegram
 
+def chat_ids(cfg: dict) -> list:
+    raw = str(cfg.get("telegram_chat_id") or "").strip()
+    if not raw:
+        return []
+    return [x for x in re.split(r"[,\s;]+", raw) if x]
+
+
 def notify(cfg: dict, text: str) -> bool:
     token = (cfg.get("telegram_bot_token") or "").strip()
-    chat = (cfg.get("telegram_chat_id") or "").strip()
-    if not token or not chat:
+    ids = chat_ids(cfg)
+    if not token or not ids:
         return False
-    try:
-        import urllib.request
-        import urllib.parse
+    import urllib.request
+    import urllib.parse
 
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
-        urllib.request.urlopen(url, data=data, timeout=20).read()
-        return True
-    except Exception as e:
-        out(f"Telegram xatosi: {e}")
-        return False
+    ok = False
+    for chat in ids:
+        try:
+            url = f"https://api.telegram.org/bot{token}/sendMessage"
+            data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
+            urllib.request.urlopen(url, data=data, timeout=20).read()
+            ok = True
+        except Exception as e:
+            out(f"Telegram xatosi ({chat}): {e}")
+    return ok
 
 
 def status_message(sess: dict, r: dict | None, extra: str = "") -> str:
@@ -900,6 +909,8 @@ def main() -> int:
                     help="bir marta so'rab, Telegram holat yuborib chiqadi (CI uchun)")
     ap.add_argument("--status-seconds", type=int, default=None,
                     help="Telegram holat xabari oralig'i (soniya)")
+    ap.add_argument("--wait", type=int, default=1800,
+                    help="login/token uchun kutish vaqti, soniya (default 1800)")
     args = ap.parse_args()
 
     cfg = load_config()
@@ -912,7 +923,7 @@ def main() -> int:
             pass
     try:
         if args.cmd == "login":
-            return cmd_login(cfg)
+            return cmd_login(cfg, wait_seconds=args.wait)
         if args.cmd == "discover":
             return cmd_discover(cfg)
         if args.cmd == "status":
