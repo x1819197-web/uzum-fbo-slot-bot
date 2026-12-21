@@ -2,7 +2,7 @@ name: Uzum slot poll (har 1 daqiqa)
 
 on:
   schedule:
-    - cron: '* * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -15,7 +15,7 @@ permissions:
 jobs:
   poll:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     env:
       DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
     steps:
@@ -58,11 +58,11 @@ jobs:
           fi
           ls -la
 
-      - name: BIR so'rov + Telegram holat xabari
+      - name: 5 daqiqa kuzatuv + har 60 soniyada Telegram holat
         if: env.DATA_TOKEN != ''
         env:
           NO_BROWSER: '1'
-        run: python bot.py run --once --status-seconds 60
+        run: python bot.py run --minutes 5 --status-seconds 60
 
       - name: Holatni data repoga qaytarish
         if: always() && env.DATA_TOKEN != ''
