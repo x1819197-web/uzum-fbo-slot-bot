@@ -746,8 +746,19 @@ def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
         except Exception as e:
             out(f"XATO: {e}")
             log_file_write(cfg, traceback.format_exc())
-            notify(cfg, f"Uzum bot ishga tushmadi: {e}")
-            return 0 if once else 1
+            if once:
+                notify(cfg, f"Uzum bot ishga tushmadi: {e}")
+                return 0
+            warn = (f"Uzum bot holati: sesiya yo'q yoki token ishlamaydi.\n"
+                    f"Xato: {str(e)[:200]}\n"
+                    "session.json tayyor bo'lguncha bu xabar takrorlanadi.")
+            out("Sesiya yo'q - kutish rejimi.")
+            while True:
+                if deadline is not None and time.time() >= deadline:
+                    out("Vaqt tugadi - ish tugadi.")
+                    return 1
+                notify(cfg, warn)
+                time.sleep(max(30, status_every or 60))
         out(f"shop_id = {sess.get('shop_id')}")
 
         def maybe_status(extra: str = "") -> None:

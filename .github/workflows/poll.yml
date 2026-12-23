@@ -11,11 +11,12 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   poll:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 355
     env:
       DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
     steps:
@@ -58,11 +59,11 @@ jobs:
           fi
           ls -la
 
-      - name: 5 daqiqa kuzatuv + har 60 soniyada Telegram holat
+      - name: 340 daqiqa kuzatuv + har 60 soniyada Telegram holat
         if: env.DATA_TOKEN != ''
         env:
           NO_BROWSER: '1'
-        run: python bot.py run --minutes 5 --status-seconds 60
+        run: python bot.py run --minutes 340 --status-seconds 60
 
       - name: Holatni data repoga qaytarish
         if: always() && env.DATA_TOKEN != ''
@@ -80,3 +81,23 @@ jobs:
           fi
           git commit -m "state ${{ github.run_id }} ${{ github.run_number }}"
           git push
+
+      - name: Keyingi boshqaruvni chaqirish (zanjir)
+        if: always() && env.DATA_TOKEN != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          QUEUED=$(curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/poll.yml/runs?status=queued&per_page=1" \
+            | grep -o '"total_count":[0-9]*' | head -1 | cut -d: -f2)
+          if [ -n "$QUEUED" ] && [ "$QUEUED" != "0" ]; then
+            echo "Navbatda $QUEUED ta run turibdi - yangi chaqiruv kerak emas"
+            exit 0
+          fi
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/poll.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "Keyingi run chaqirildi"
