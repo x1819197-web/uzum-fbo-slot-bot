@@ -1,0 +1,20 @@
+name: chain-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Test
+        run: echo "chain test $(date -u)"
+      - name: Keyingisini chaqirish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run chain-test.yml --ref main
