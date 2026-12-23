@@ -47,8 +47,9 @@ DEFAULTS = {
     "invoice_ids": [],
     "stock_id": None,
     "pool_source": None,
-    "list_path": "/seller/shop/{shopId}/v2/invoice/time-slot",
+    "list_path": "/seller/shop/{shopId}/v2/invoice/time-slot/get",
     "set_path": "/seller/shop/{shopId}/v2/invoice/time-slot/set",
+    "invoice_path": "/seller/shop/{shopId}/invoice?page=0&size=20",
     "poll_seconds": 60,
     "status_seconds": 60,
     "lookahead_days": 30,
@@ -375,8 +376,7 @@ def fetch_slots(page, cfg: dict, token: str, shop_id: Any) -> dict:
     body = {
         "invoiceIds": cfg.get("invoice_ids") or [],
         "poolSource": cfg.get("pool_source"),
-        "timeFrom": int(time.time() * 1000),
-        "timeTo": int((time.time() + 86400 * int(cfg.get("lookahead_days", 30))) * 1000),
+        "timeFrom": int(time.time() * 1000) + 5000,
     }
     if not body["invoiceIds"]:
         body.pop("invoiceIds")
@@ -462,14 +462,22 @@ def http_post(cfg: dict, path: str, body: dict, token: str) -> dict:
     return {"status": r.status_code, "data": data}
 
 
+OAUTH_BASIC = "YjJiLWZyb250OmNsaWVudFNlY3JldA=="  # b2b-front:clientSecret
+
+
 def refresh_access(cfg: dict, refresh: str) -> dict:
-    """POST /oauth/token grant_type=refresh_token"""
+    """POST /oauth/token grant_type=refresh_token (Basic auth, x-www-form-urlencoded)."""
     import requests as rq
+    from urllib.parse import urlencode
     url = cfg["base_url"].rstrip("/") + "/oauth/token"
     r = rq.post(
         url,
-        data={"grant_type": "refresh_token", "refresh_token": refresh},
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        data=urlencode({"grant_type": "refresh_token", "refresh_token": refresh}),
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Authorization": f"Basic {OAUTH_BASIC}",
+            "Accept": "application/json",
+        },
         timeout=30,
     )
     try:
@@ -482,10 +490,7 @@ def ensure_session_token(cfg: dict, sess: dict) -> str:
     token = sess.get("access", "")
     if not token:
         raise RuntimeError("Sesiya yo'q. Avval `login` yoki `token` buyrug'ini bajaring.")
-    probe = http_post(
-        cfg, fmt_path(cfg["list_path"], sess.get("shop_id")),
-        {"timeFrom": int(time.time() * 1000)}, token,
-    )
+    probe = session_slots(cfg, sess, token)
     if probe["status"] not in (401, 403):
         return token
     refresh = sess.get("refresh", "")
@@ -504,9 +509,9 @@ def ensure_session_token(cfg: dict, sess: dict) -> str:
 
 
 def session_slots(cfg: dict, sess: dict, token: str) -> dict:
+    # Uzum `timeFrom` dan oldingi vaqtni rad etadi -> bir necha soniya ilinga.
     body: dict = {
-        "timeFrom": int(time.time() * 1000),
-        "timeTo": int((time.time() + 86400 * int(cfg.get("lookahead_days", 30))) * 1000),
+        "timeFrom": int(time.time() * 1000) + 5000,
     }
     if cfg.get("invoice_ids"):
         body["invoiceIds"] = cfg["invoice_ids"]
@@ -523,6 +528,55 @@ def session_book(cfg: dict, sess: dict, token: str, slot: dict) -> dict:
         body["stockId"] = cfg["stock_id"]
     body["poolSource"] = cfg.get("pool_source") or slot.get("poolSource")
     return http_post(cfg, fmt_path(cfg["set_path"], sess.get("shop_id")), body, token)
+
+
+def session_invoices(cfg: dict, sess: dict, token: str) -> dict:
+    import requests as rq
+    url = cfg["base_url"].rstrip("/") + fmt_path(
+        cfg.get("invoice_path", "/seller/shop/{shopId}/invoice?page=0&size=20"),
+        sess.get("shop_id"),
+    )
+    r = rq.get(
+        url,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        timeout=30,
+    )
+    try:
+        data = r.json()
+    except Exception:
+        data = {"raw": r.text[:500]}
+    return {"status": r.status_code, "data": data}
+
+
+def reserved_times(data: Any) -> set:
+    """Invoice ro'yxatidan hozir band qilingan timeFrom qiymatlarini yig'adi."""
+    out_set: set = set()
+    rows = None
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        for key in ("payload", "content", "data", "result", "items"):
+            v = data.get(key)
+            if isinstance(v, list):
+                rows = v
+                break
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        res = row.get("timeSlotReservation") or {}
+        if not res or res.get("status") not in (None, "RESERVED", "CONFIRMED"):
+            continue
+        tf = res.get("timeFrom")
+        if tf is None:
+            for s in (res.get("timeSlots") or []):
+                if isinstance(s, dict) and s.get("timeFrom") is not None:
+                    out_set.add(int(s["timeFrom"]))
+            continue
+        try:
+            out_set.add(int(tf))
+        except Exception:
+            pass
+    return out_set
 
 
 # ---------------------------------------------------------------- telegram
@@ -560,7 +614,13 @@ def status_message(sess: dict, r: dict | None, extra: str = "") -> str:
     http = r.get("status") if r else "-"
     slotlar = 0
     if r and isinstance(r.get("data"), dict):
-        ts = r["data"].get("timeSlots") or r["data"].get("slots") or []
+        d = r["data"]
+        ts = d.get("timeSlots") or d.get("slots") or []
+        inner = d.get("payload")
+        if not ts and isinstance(inner, dict):
+            ts = inner.get("timeSlots") or inner.get("slots") or []
+        if not ts and isinstance(inner, list):
+            ts = [x for x in inner if isinstance(x, dict) and "timeFrom" in x]
         if isinstance(ts, list):
             slotlar = len(ts)
     err = (r or {}).get("error") or ""
@@ -760,6 +820,16 @@ def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
                 notify(cfg, warn)
                 time.sleep(max(30, status_every or 60))
         out(f"shop_id = {sess.get('shop_id')}")
+        reserved: set = set()
+        try:
+            inv = session_invoices(cfg, sess, token)
+            if inv.get("status") == 200:
+                reserved = reserved_times(inv.get("data"))
+                out(f"Hozir band qilingan slotlar: {len(reserved)}")
+            else:
+                out(f"Invoice ro'yxati HTTP {inv.get('status')} - kuzatuv davom etadi")
+        except Exception as e:
+            out(f"Invoice ro'yxatini olishda xato: {e}")
 
         def maybe_status(extra: str = "") -> None:
             nonlocal last_status_at
@@ -774,10 +844,20 @@ def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
                 break
             err = ""
             try:
-                token = ensure_session_token(cfg, sess)
                 r = session_slots(cfg, sess, token)
+                if r.get("status") in (401, 403):
+                    token = ensure_session_token(cfg, sess)
+                    r = session_slots(cfg, sess, token)
                 last_r = r
                 status = r.get("status")
+
+                if status == 429:
+                    out("Uzum API cheklovi (429) - 120s kutamiz")
+                    maybe_status(extra="429 cheklov")
+                    if once:
+                        break
+                    time.sleep(120)
+                    continue
 
                 if status != last_status:
                     out(f"HTTP {status}")
@@ -796,6 +876,21 @@ def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
 
                 empty_logged = False
                 key = str(slot.get("timeFrom"))
+                try:
+                    tf = int(slot.get("timeFrom"))
+                except Exception:
+                    tf = None
+
+                if tf is not None and tf in reserved:
+                    if key not in notified:
+                        out(f"Slot hozir band qilingan: {ts_label(tf)} - kuzatuv davom etadi")
+                        notified.add(key)
+                    maybe_status(extra="holat: slot hozir band qilingan")
+                    if once:
+                        break
+                    time.sleep(interval)
+                    continue
+
                 if key not in notified:
                     msg = (f"Timeslot topildi: {ts_label(slot.get('timeFrom'))}"
                            f" - {ts_label(slot.get('timeTo'))}")
@@ -811,6 +906,8 @@ def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
                                        f"{json.dumps(br.get('data'), ensure_ascii=False)[:500]}")
                     if br.get("status") in (200, 201):
                         booked = True
+                        if tf is not None:
+                            reserved.add(tf)
                         msg = f"TIMESLOT BAND QILINDI: {ts_label(slot.get('timeFrom'))}"
                         out(msg)
                         notify(cfg, f"Uzum: {msg}")

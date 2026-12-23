@@ -59,11 +59,11 @@ jobs:
           fi
           ls -la
 
-      - name: 340 daqiqa kuzatuv + har 60 soniyada Telegram holat
+      - name: 340 daqiqa kuzatuv + har 30 daqiqada Telegram holat
         if: env.DATA_TOKEN != ''
         env:
           NO_BROWSER: '1'
-        run: python bot.py run --minutes 340 --status-seconds 60
+        run: python bot.py run --minutes 340 --status-seconds 1800
 
       - name: Holatni data repoga qaytarish
         if: always() && env.DATA_TOKEN != ''
