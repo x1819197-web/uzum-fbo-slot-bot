@@ -642,6 +642,66 @@ def reserved_map(data: Any) -> dict:
     return res_map
 
 
+def invoice_state(data: Any) -> dict:
+    """Invoice id -> asosiy ko'rsatkichlar (holat, sotuv, vaqt)."""
+    st: dict = {}
+    rows = None
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        for key in ("payload", "content", "data", "result", "items"):
+            v = data.get(key)
+            if isinstance(v, list):
+                rows = v
+                break
+    for row in rows or []:
+        if not isinstance(row, dict) or row.get("id") is None:
+            continue
+        inv = row.get("invoiceStatus") or {}
+        res = row.get("timeSlotReservation") or {}
+        try:
+            iid = int(row["id"])
+        except Exception:
+            continue
+        st[iid] = {
+            "number": row.get("invoiceNumber"),
+            "status": inv.get("value") or row.get("status"),
+            "status_text": inv.get("text") or row.get("status"),
+            "accepted": row.get("totalAccepted") or 0,
+            "to_stock": row.get("totalToStock") or 0,
+            "price": row.get("fullPrice"),
+            "timeFrom": res.get("timeFrom"),
+        }
+    return st
+
+
+def diff_invoices(old: dict, new: dict) -> list:
+    """Ikkita invoice holati orasidagi farqni xabar matniga aylantiradi."""
+    msgs: list = []
+    for iid, s in new.items():
+        o = old.get(iid)
+        num = s.get("number") or iid
+        if o is None:
+            msgs.append(f"Yangi postavka paydo bo'ldi: {num} ({s.get('status_text')})")
+            continue
+        if o.get("status") != s.get("status"):
+            msgs.append(f"Postavka {num}: holat {o.get('status_text')} "
+                        f"-> {s.get('status_text')}")
+        if (s.get("accepted") or 0) > (o.get("accepted") or 0):
+            msgs.append(f"MOL SOTILDI: {num} - qabul qilindi {s.get('accepted')} dona")
+        if (s.get("to_stock") or 0) > (o.get("to_stock") or 0):
+            msgs.append(f"Omborga kirdi: {num} - {s.get('to_stock')} dona")
+        if (s.get("price") or 0) != (o.get("price") or 0):
+            msgs.append(f"Postavka {num} summasi: {o.get('price')} -> {s.get('price')}")
+        if s.get("timeFrom") and o.get("timeFrom") and s.get("timeFrom") != o.get("timeFrom"):
+            msgs.append(f"Postavka {num} vaqti o'zgardi: "
+                        f"{ts_label(o.get('timeFrom'))} -> {ts_label(s.get('timeFrom'))}")
+    for iid, o in old.items():
+        if iid not in new:
+            msgs.append(f"Postavka ro'yxatdan chiqdi: {o.get('number') or iid}")
+    return msgs
+
+
 # ---------------------------------------------------------------- telegram
 
 def chat_ids(cfg: dict) -> list:
@@ -689,7 +749,7 @@ def status_message(sess: dict, r: dict | None, extra: str = "",
             slotlar = len(ts)
     err = (r or {}).get("error") or ""
     parts = [
-        f"Uzum bot holati: {now}",
+        f"BOT ISHLAYAPTI - Uzum holati: {now}",
         f"shop: {sess.get('shop_id') or '-'}",
         f"API: HTTP {http}",
         f"ochiq slotlar: {slotlar}",
@@ -893,10 +953,12 @@ def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
         out(f"shop_id = {sess.get('shop_id')}")
         invoice_ids = [int(x) for x in (cfg.get("invoice_ids") or [])]
         reserved_by_inv: dict = {}
+        inv_state: dict = {}
         try:
             inv = session_invoices(cfg, sess, token)
             if inv.get("status") == 200:
                 reserved_by_inv = reserved_map(inv.get("data"))
+                inv_state = invoice_state(inv.get("data"))
                 out(f"Hozir band qilingan slotlar: {len(reserved_by_inv)}")
                 for iid, tf in reserved_by_inv.items():
                     out(f"  invoice {iid} -> {ts_label(tf)}")
@@ -905,24 +967,44 @@ def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
         except Exception as e:
             out(f"Invoice ro'yxatini olishda xato: {e}")
 
-        def refresh_reserved() -> None:
-            nonlocal reserved_by_inv
+        if not once:
+            notify(cfg, f"Uzum bot ISHLAYAPTI (shop {sess.get('shop_id')}). "
+                        f"Intervallar: slot {interval}s, holat {status_every}s. "
+                        f"Postavkalar: {len(inv_state)} ta.")
+
+        def refresh_reserved(announce: bool = True) -> None:
+            nonlocal reserved_by_inv, inv_state
             try:
                 inv = session_invoices(cfg, sess, token)
                 if inv.get("status") == 200:
-                    reserved_by_inv = reserved_map(inv.get("data"))
+                    data = inv.get("data")
+                    reserved_by_inv = reserved_map(data)
+                    new_state = invoice_state(data)
+                    if announce and inv_state:
+                        for msg in diff_invoices(inv_state, new_state):
+                            out(msg)
+                            log_file_write(cfg, msg)
+                            notify(cfg, f"Uzum: {msg}")
+                    inv_state = new_state
+                elif announce and inv.get("status") in (401, 403):
+                    msg = ("Uzum sessiyasi ishlamayapti (invoice HTTP "
+                           f"{inv.get('status')}) - qayta `login` kerak!")
+                    out(msg)
+                    notify(cfg, msg)
             except Exception as e:
                 out(f"Invoice ro'yxatini yangilashda xato: {e}")
 
         def maybe_status(extra: str = "") -> None:
             nonlocal last_status_at
             if status_every and (time.time() - last_status_at) >= status_every:
-                refresh_reserved()
+                refresh_reserved(announce=True)
                 notify(cfg, status_message(sess, last_r, extra=extra,
                                            reservations=dict(reserved_by_inv)))
                 last_status_at = time.time()
 
         last_status = None
+        last_inv_at = time.time()
+        inv_every = max(30, int(cfg.get("invoice_check_seconds", 120)))
         targets = invoice_ids or [None]
         while True:
             if deadline is not None and time.time() >= deadline:
@@ -948,6 +1030,10 @@ def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
                 if status != last_status:
                     out(f"HTTP {status}")
                     last_status = status
+
+                if time.time() - last_inv_at >= inv_every:
+                    last_inv_at = time.time()
+                    refresh_reserved(announce=True)
 
                 slots = pick_slots(r.get("data") or {})
                 if not slots:
