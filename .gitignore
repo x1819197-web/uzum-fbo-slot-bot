@@ -16,3 +16,4 @@ dist/
 venv/
 .env
 token_out.txt
+run*.zip
