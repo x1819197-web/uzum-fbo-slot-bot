@@ -1,0 +1,41 @@
+name: diag
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+    steps:
+      - name: Kodni olish
+        uses: actions/checkout@v4
+
+      - name: Holat (shaxsiy data repo)
+        if: env.DATA_TOKEN != ''
+        uses: actions/checkout@v4
+        with:
+          repository: x1819197-web/uzum-fbo-slot-data
+          token: ${{ secrets.DATA_TOKEN }}
+          path: data
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: O'rnatish
+        run: pip install -q requests
+
+      - name: Sesiya va configni ko'chirish
+        run: |
+          cp -f data/session.json session.json
+          cp -f data/config.json config.json
+
+      - name: Diagnostika
+        run: python ci_diag.py

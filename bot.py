@@ -481,9 +481,12 @@ def refresh_access(cfg: dict, refresh: str) -> dict:
         timeout=30,
     )
     try:
-        return r.json()
+        data = r.json()
     except Exception:
-        return {}
+        data = {"_raw": (r.text or "")[:300]}
+    if isinstance(data, dict):
+        data["_status"] = r.status_code
+    return data
 
 
 def ensure_session_token(cfg: dict, sess: dict) -> str:
@@ -493,13 +496,19 @@ def ensure_session_token(cfg: dict, sess: dict) -> str:
     probe = session_slots(cfg, sess, token)
     if probe["status"] not in (401, 403):
         return token
+    out(f"Token tekshiruvi HTTP {probe['status']} - refresh qilinmoqda")
     refresh = sess.get("refresh", "")
     if not refresh:
         raise RuntimeError("Access token muddati tugadi, refresh yo'q. Qayta `login` qiling.")
     data = refresh_access(cfg, refresh)
     new = data.get("access_token") or data.get("access")
     if not new:
-        raise RuntimeError("Refresh ishlamadi. Qayta `login` qiling.")
+        raise RuntimeError(
+            f"Refresh ishlamadi (probe HTTP {probe['status']}, "
+            f"refresh HTTP {data.get('_status')}, "
+            f"{str(data.get('_raw') or data.get('error') or '')[:160]}). "
+            "Qayta `login` qiling."
+        )
     sess["access"] = new
     if data.get("refresh_token"):
         sess["refresh"] = data["refresh_token"]
