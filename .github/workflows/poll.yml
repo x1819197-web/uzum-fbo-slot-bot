@@ -1,8 +1,8 @@
-name: Uzum slot poll (har 1 daqiqa)
+name: Uzum slot poll (uzluksiz zanjir)
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -14,7 +14,37 @@ permissions:
   actions: write
 
 jobs:
+  guard:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.check.outputs.go }}
+    steps:
+      - name: Boshqa faol run bormi?
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          API="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/poll.yml/runs?per_page=20"
+          ACTIVE=$(curl -sS -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" "$API" \
+            | jq --arg id "${{ github.run_id }}" \
+                '[.workflow_runs[]
+                  | select(.id != ($id | tonumber))
+                  | select(.status == "queued" or .status == "pending"
+                        or .status == "in_progress" or .status == "waiting"
+                        or .status == "requested")] | length')
+          if [ -z "$ACTIVE" ] || [ "$ACTIVE" = "0" ]; then
+            echo "Faol run yo'q - kuzatuv boshlanadi"
+            echo "go=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "$ACTIVE ta faol run turibdi - bu cron e'tiborsiz"
+            echo "go=0" >> "$GITHUB_OUTPUT"
+          fi
+
   poll:
+    needs: guard
+    if: ${{ always() && (github.event_name == 'workflow_dispatch' || needs.guard.outputs.go == '1') }}
     runs-on: ubuntu-latest
     timeout-minutes: 355
     env:
@@ -59,11 +89,11 @@ jobs:
           fi
           ls -la
 
-      - name: 340 daqiqa kuzatuv + har 30 daqiqada Telegram holat
+      - name: 340 daqiqa kuzatuv + har 15 daqiqada Telegram holat
         if: env.DATA_TOKEN != ''
         env:
           NO_BROWSER: '1'
-        run: python bot.py run --minutes 340 --status-seconds 1800
+        run: python bot.py run --minutes 340 --status-seconds 900
 
       - name: Holatni data repoga qaytarish
         if: always() && env.DATA_TOKEN != ''

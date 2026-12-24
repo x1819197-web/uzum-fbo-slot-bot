@@ -671,7 +671,8 @@ def notify(cfg: dict, text: str) -> bool:
     return ok
 
 
-def status_message(sess: dict, r: dict | None, extra: str = "") -> str:
+def status_message(sess: dict, r: dict | None, extra: str = "",
+                   reservations: dict | None = None) -> str:
     """Har status_seconds da yuboriladigan holat xabari."""
     now = dt.datetime.now().strftime("%d.%m.%Y %H:%M:%S")
     http = r.get("status") if r else "-"
@@ -695,8 +696,14 @@ def status_message(sess: dict, r: dict | None, extra: str = "") -> str:
     ]
     if err:
         parts.append(f"xato: {str(err)[:120]}")
+    if reservations:
+        parts.append("Postavkalar:")
+        for iid, tf in sorted(reservations.items()):
+            parts.append(f"  {iid}: {ts_label(tf)}")
     if extra:
         parts.append(extra)
+    else:
+        parts.append("O'zgarish yo'q - kuzatuv davom etmoqda")
     return "\n".join(parts)
 
 
@@ -911,7 +918,8 @@ def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
             nonlocal last_status_at
             if status_every and (time.time() - last_status_at) >= status_every:
                 refresh_reserved()
-                notify(cfg, status_message(sess, last_r, extra=extra))
+                notify(cfg, status_message(sess, last_r, extra=extra,
+                                           reservations=dict(reserved_by_inv)))
                 last_status_at = time.time()
 
         last_status = None
