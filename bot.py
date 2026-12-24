@@ -403,6 +403,27 @@ def pick_soonest(payload: dict) -> dict | None:
     return best
 
 
+def pick_slots(payload: dict) -> list:
+    """Ochiq slotlarni vaqt bo'yicha o'sish tartibida qaytaradi."""
+    slots = []
+    if isinstance(payload, dict):
+        data = payload.get("data") if "data" in payload else payload
+        if isinstance(data, dict):
+            inner = data.get("payload") or data.get("result") or data
+            if isinstance(inner, dict):
+                slots = inner.get("timeSlots") or inner.get("slots") or []
+    out_list = []
+    for s in slots or []:
+        if not isinstance(s, dict) or s.get("timeFrom") is None:
+            continue
+        try:
+            out_list.append((int(s["timeFrom"]), s))
+        except Exception:
+            continue
+    out_list.sort(key=lambda p: p[0])
+    return [s for _, s in out_list]
+
+
 def book_slot(page, cfg: dict, token: str, shop_id: Any, slot: dict) -> dict:
     body = {
         "timeFrom": slot.get("timeFrom"),
@@ -529,10 +550,12 @@ def session_slots(cfg: dict, sess: dict, token: str) -> dict:
     return http_post(cfg, fmt_path(cfg["list_path"], sess.get("shop_id")), body, token)
 
 
-def session_book(cfg: dict, sess: dict, token: str, slot: dict) -> dict:
+def session_book(cfg: dict, sess: dict, token: str, slot: dict,
+                 invoice_ids: list | None = None) -> dict:
     body: dict = {"timeFrom": slot.get("timeFrom")}
-    if cfg.get("invoice_ids"):
-        body["invoiceIds"] = cfg["invoice_ids"]
+    ids = invoice_ids if invoice_ids is not None else cfg.get("invoice_ids")
+    if ids:
+        body["invoiceIds"] = list(ids)
     if cfg.get("stock_id"):
         body["stockId"] = cfg["stock_id"]
     body["poolSource"] = cfg.get("pool_source") or slot.get("poolSource")
@@ -586,6 +609,37 @@ def reserved_times(data: Any) -> set:
         except Exception:
             pass
     return out_set
+
+
+def reserved_map(data: Any) -> dict:
+    """Invoice id -> hozir band qilingan timeFrom (ms)."""
+    res_map: dict = {}
+    rows = None
+    if isinstance(data, list):
+        rows = data
+    elif isinstance(data, dict):
+        for key in ("payload", "content", "data", "result", "items"):
+            v = data.get(key)
+            if isinstance(v, list):
+                rows = v
+                break
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        res = row.get("timeSlotReservation") or {}
+        if not res or res.get("status") not in (None, "RESERVED", "CONFIRMED"):
+            continue
+        tf = res.get("timeFrom")
+        if tf is None:
+            continue
+        inv_id = row.get("id")
+        if inv_id is None:
+            continue
+        try:
+            res_map[int(inv_id)] = int(tf)
+        except Exception:
+            pass
+    return res_map
 
 
 # ---------------------------------------------------------------- telegram
@@ -799,6 +853,7 @@ def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
     interval = max(10, int(cfg.get("poll_seconds", 60)))
     status_every = max(0, int(cfg.get("status_seconds", 60)))
     notified: set = set()
+    failed: set = set()
     booked = False
     empty_logged = False
     started = time.time()
@@ -829,25 +884,39 @@ def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
                 notify(cfg, warn)
                 time.sleep(max(30, status_every or 60))
         out(f"shop_id = {sess.get('shop_id')}")
-        reserved: set = set()
+        invoice_ids = [int(x) for x in (cfg.get("invoice_ids") or [])]
+        reserved_by_inv: dict = {}
         try:
             inv = session_invoices(cfg, sess, token)
             if inv.get("status") == 200:
-                reserved = reserved_times(inv.get("data"))
-                out(f"Hozir band qilingan slotlar: {len(reserved)}")
+                reserved_by_inv = reserved_map(inv.get("data"))
+                out(f"Hozir band qilingan slotlar: {len(reserved_by_inv)}")
+                for iid, tf in reserved_by_inv.items():
+                    out(f"  invoice {iid} -> {ts_label(tf)}")
             else:
                 out(f"Invoice ro'yxati HTTP {inv.get('status')} - kuzatuv davom etadi")
         except Exception as e:
             out(f"Invoice ro'yxatini olishda xato: {e}")
 
+        def refresh_reserved() -> None:
+            nonlocal reserved_by_inv
+            try:
+                inv = session_invoices(cfg, sess, token)
+                if inv.get("status") == 200:
+                    reserved_by_inv = reserved_map(inv.get("data"))
+            except Exception as e:
+                out(f"Invoice ro'yxatini yangilashda xato: {e}")
+
         def maybe_status(extra: str = "") -> None:
             nonlocal last_status_at
             if status_every and (time.time() - last_status_at) >= status_every:
+                refresh_reserved()
                 notify(cfg, status_message(sess, last_r, extra=extra))
                 last_status_at = time.time()
 
         last_status = None
-        while not booked:
+        targets = invoice_ids or [None]
+        while True:
             if deadline is not None and time.time() >= deadline:
                 out("Vaqt tugadi - ish tugadi.")
                 break
@@ -872,58 +941,92 @@ def cmd_run(cfg: dict, minutes: int = 0, once: bool = False) -> int:
                     out(f"HTTP {status}")
                     last_status = status
 
-                slot = pick_soonest(r.get("data") or {})
-                if not slot:
+                slots = pick_slots(r.get("data") or {})
+                if not slots:
                     if not empty_logged:
-                        out("Bo'sh timeslot hozircha yo'q, kuzatilmoqda...")
+                        out("Ochiq timeslot hozircha yo'q, kuzatilmoqda...")
                         empty_logged = True
                     maybe_status()
                     if once:
                         break
                     time.sleep(interval)
                     continue
-
                 empty_logged = False
-                key = str(slot.get("timeFrom"))
-                try:
-                    tf = int(slot.get("timeFrom"))
-                except Exception:
-                    tf = None
 
-                if tf is not None and tf in reserved:
-                    if key not in notified:
-                        out(f"Slot hozir band qilingan: {ts_label(tf)} - kuzatuv davom etadi")
-                        notified.add(key)
-                    maybe_status(extra="holat: slot hozir band qilingan")
+                # Har invoice uchun eng yaqin (hozirgisidan oldingi) slotni tanlaymiz.
+                plan = []
+                for iid in targets:
+                    cur = reserved_by_inv.get(iid) if iid is not None else None
+                    best = None
+                    for s in slots:
+                        try:
+                            tf = int(s.get("timeFrom"))
+                        except Exception:
+                            continue
+                        if cur is not None and tf >= cur:
+                            continue
+                        best = s
+                        break
+                    if best is not None:
+                        plan.append((iid, best))
+
+                if not plan:
+                    summary = ", ".join(
+                        f"{iid}: {ts_label(reserved_by_inv.get(iid))}"
+                        for iid in targets if iid is not None
+                    )
+                    msg = (f"Eng yaqin ochiq slotlar hozirgi banddan keyin "
+                           f"({summary}) - kuzatuv davom etadi")
+                    if msg not in notified:
+                        out(msg)
+                        notified.add(msg)
+                    maybe_status(extra="holat: yaxshiroq slot yo'q")
                     if once:
                         break
                     time.sleep(interval)
                     continue
 
+                # Bitta soatda bittadan band qilish (API cheklovi uchun).
+                plan.sort(key=lambda p: int(p[1].get("timeFrom")))
+                iid, slot = plan[0]
+                try:
+                    tf = int(slot.get("timeFrom"))
+                except Exception:
+                    tf = None
+                key = f"{iid}:{tf}"
                 if key not in notified:
-                    msg = (f"Timeslot topildi: {ts_label(slot.get('timeFrom'))}"
-                           f" - {ts_label(slot.get('timeTo'))}")
+                    msg = (f"Timeslot topildi (invoice {iid}): "
+                           f"{ts_label(slot.get('timeFrom'))} - {ts_label(slot.get('timeTo'))}"
+                           + (f" | hozirgi: {ts_label(reserved_by_inv.get(iid))}"
+                              if iid is not None and reserved_by_inv.get(iid) else ""))
                     out(msg)
                     log_file_write(cfg, msg)
                     notify(cfg, f"Uzum: {msg}")
                     notified.add(key)
 
-                if cfg.get("auto_book", True):
-                    br = session_book(cfg, sess, token, slot)
-                    out(f"Band qilish -> HTTP {br.get('status')}")
-                    log_file_write(cfg, f"book HTTP {br.get('status')} "
-                                       f"{json.dumps(br.get('data'), ensure_ascii=False)[:500]}")
-                    if br.get("status") in (200, 201):
-                        booked = True
-                        if tf is not None:
-                            reserved.add(tf)
-                        msg = f"TIMESLOT BAND QILINDI: {ts_label(slot.get('timeFrom'))}"
-                        out(msg)
-                        notify(cfg, f"Uzum: {msg}")
-                        break
-                    notify(cfg, f"Uzum: band qilishda HTTP {br.get('status')}")
-                else:
+                if not cfg.get("auto_book", True):
                     out("auto_book o'chirilgan - faqat kuzatuv.")
+                    if once:
+                        break
+                    time.sleep(interval)
+                    continue
+
+                br = session_book(cfg, sess, token, slot,
+                                  invoice_ids=([iid] if iid is not None else None))
+                out(f"Band qilish (invoice {iid}) -> HTTP {br.get('status')}")
+                log_file_write(cfg, f"book invoice={iid} HTTP {br.get('status')} "
+                                   f"{json.dumps(br.get('data'), ensure_ascii=False)[:500]}")
+                if br.get("status") in (200, 201):
+                    booked = True
+                    if iid is not None and tf is not None:
+                        reserved_by_inv[iid] = tf
+                    ok = (f"TIMESLOT BAND QILINDI (invoice {iid}): "
+                          f"{ts_label(slot.get('timeFrom'))}")
+                    out(ok)
+                    notify(cfg, f"Uzum: {ok}")
+                elif key not in failed:
+                    failed.add(key)
+                    notify(cfg, f"Uzum: invoice {iid} band qilishda HTTP {br.get('status')}")
 
             except Exception as e:
                 err = str(e)
